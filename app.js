@@ -1,5 +1,5 @@
 (function () {
-    const APP_VERSION = '1.5.3';
+    const APP_VERSION = '1.5.4';
     document.title = `Canva分割文案 · v${APP_VERSION}`;
 
     const STORAGE_KEY = 'canva-script.split-script.v2';
@@ -808,8 +808,43 @@
     function unwrapQuotedClipboard(plain) {
         let s = String(plain == null ? '' : plain).replace(/\r\n/g, '\n').replace(/\r/g, '\n');
         if (s.endsWith('\n') && s.indexOf('\n') !== s.length - 1) s = s.slice(0, -1);
-        if (s.length >= 2 && s.charAt(0) === '"' && s.charAt(s.length - 1) === '"') {
-            return s.slice(1, -1).replace(/""/g, '"');
+        if (s.length < 2 || s.charAt(0) !== '"') return null;
+        let out = '';
+        let i = 1;
+        while (i < s.length) {
+            if (s.charAt(i) === '"') {
+                if (s.charAt(i + 1) === '"') {
+                    out += '"';
+                    i += 2;
+                    continue;
+                }
+                if (i === s.length - 1) return out;
+                return null;
+            }
+            out += s.charAt(i);
+            i += 1;
+        }
+        return null;
+    }
+
+    function readCsvQuotedField(src, start) {
+        let value = '';
+        let i = start + 1;
+        while (i < src.length) {
+            if (src.charAt(i) === '"') {
+                if (src.charAt(i + 1) === '"') {
+                    value += '"';
+                    i += 2;
+                    continue;
+                }
+                const next = i + 1 >= src.length ? '' : src.charAt(i + 1);
+                if (next === '' || next === '\t' || next === '\n') {
+                    return { value, next: i + 1 };
+                }
+                return null;
+            }
+            value += src.charAt(i);
+            i += 1;
         }
         return null;
     }
@@ -833,43 +868,48 @@
         if (!src) return [['']];
         const rows = [];
         let row = [];
-        let cell = '';
-        let inQuotes = false;
-        for (let i = 0; i < src.length; i += 1) {
-            const ch = src[i];
-            if (inQuotes) {
-                if (ch === '"') {
-                    if (src[i + 1] === '"') {
-                        cell += '"';
-                        i += 1;
-                    } else {
-                        inQuotes = false;
-                    }
+        let i = 0;
+        const pushField = (value) => {
+            row.push(value);
+        };
+        while (i < src.length) {
+            if (src.charAt(i) === '"') {
+                const quoted = readCsvQuotedField(src, i);
+                if (quoted) {
+                    pushField(quoted.value);
+                    i = quoted.next;
                 } else {
-                    cell += ch;
+                    let cell = '';
+                    while (i < src.length && src.charAt(i) !== '\t' && src.charAt(i) !== '\n') {
+                        cell += src.charAt(i);
+                        i += 1;
+                    }
+                    pushField(cell);
+                }
+            } else {
+                let cell = '';
+                while (i < src.length && src.charAt(i) !== '\t' && src.charAt(i) !== '\n') {
+                    cell += src.charAt(i);
+                    i += 1;
+                }
+                pushField(cell);
+            }
+            if (i >= src.length) {
+                rows.push(row);
+                break;
+            }
+            if (src.charAt(i) === '\t') {
+                i += 1;
+                if (i >= src.length) {
+                    row.push('');
+                    rows.push(row);
                 }
                 continue;
             }
-            if (ch === '"' && cell === '') {
-                inQuotes = true;
-                continue;
-            }
-            if (ch === '\t') {
-                row.push(cell);
-                cell = '';
-                continue;
-            }
-            if (ch === '\n') {
-                row.push(cell);
-                rows.push(row);
-                row = [];
-                cell = '';
-                continue;
-            }
-            cell += ch;
+            rows.push(row);
+            row = [];
+            i += 1;
         }
-        row.push(cell);
-        if (!(row.length === 1 && row[0] === '' && rows.length)) rows.push(row);
         while (rows.length > 1 && rows[rows.length - 1].length === 1 && rows[rows.length - 1][0] === '') {
             rows.pop();
         }
