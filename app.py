@@ -11,7 +11,7 @@ from urllib.parse import unquote, urlsplit
 
 import webview
 
-APP_VERSION = "1.5.7"
+APP_VERSION = "1.5.8"
 APP_TITLE = f"Canva分割文案 · v{APP_VERSION}"
 APP_W = 1200
 APP_H = 1200
@@ -255,7 +255,7 @@ def _window_pid(hwnd):
     return pid.value
 
 
-def _process_image_name(pid):
+def _process_image_path(pid):
     if not pid:
         return ""
     PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
@@ -268,19 +268,30 @@ def _process_image_name(pid):
         size = wintypes.DWORD(len(buf))
         if not kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
             return ""
-        return Path(buf.value).name.lower()
+        return buf.value
     finally:
         kernel32.CloseHandle(handle)
 
 
+def _norm_exe_path(path):
+    if not path:
+        return ""
+    try:
+        return os.path.normcase(str(Path(path).resolve()))
+    except OSError:
+        return os.path.normcase(str(path))
+
+
 def _is_own_app_process(pid):
-    name = _process_image_name(pid)
-    if not name:
+    path = _norm_exe_path(_process_image_path(pid))
+    if not path:
         return False
-    current = _process_image_name(os.getpid()) or Path(sys.executable).name.lower()
-    if name == current or name == Path(sys.executable).name.lower() or name == "splitcanva.exe":
-        return True
-    return name.startswith("python") and name.endswith(".exe")
+    own_paths = {
+        _norm_exe_path(_process_image_path(os.getpid())),
+        _norm_exe_path(sys.executable),
+    }
+    own_paths.discard("")
+    return path in own_paths
 
 
 def _force_kill_pid(pid):
@@ -324,6 +335,47 @@ def close_existing():
     time.sleep(0.2)
 
 
+def _navigation_uri(args):
+    if hasattr(args, "get_Uri"):
+        return str(args.get_Uri())
+    return str(getattr(args, "Uri", "") or "")
+
+
+def navigation_allowed(uri, port):
+    text = str(uri or "").strip()
+    if text in {"about:blank", "about:blank#blocked"}:
+        return True
+    parts = urlsplit(text)
+    if parts.scheme != "http":
+        return False
+    host = (parts.hostname or "").lower()
+    if host not in {"127.0.0.1", "localhost"}:
+        return False
+    return parts.port == int(port)
+
+
+def harden_webview(port):
+    webview.settings["ALLOW_DOWNLOADS"] = False
+    webview.settings["ALLOW_FILE_URLS"] = False
+    webview.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = False
+    webview.settings["IGNORE_SSL_ERRORS"] = False
+    if sys.platform != "win32":
+        return
+
+    from webview.platforms.edgechromium import EdgeChrome
+
+    def on_navigation_start(self, sender, args):
+        try:
+            uri = _navigation_uri(args)
+        except Exception:
+            args.Cancel = True
+            return
+        if not navigation_allowed(uri, port):
+            args.Cancel = True
+
+    EdgeChrome.on_navigation_start = on_navigation_start
+
+
 def main():
     close_existing()
 
@@ -332,6 +384,7 @@ def main():
         raise SystemExit(f"找不到页面：{index}")
 
     port = start_static_server()
+    harden_webview(port)
     window = webview.create_window(
         APP_TITLE,
         url=f"http://127.0.0.1:{port}/index.html",

@@ -1,5 +1,5 @@
 (function () {
-    const APP_VERSION = '1.5.7';
+    const APP_VERSION = '1.5.8';
     document.title = `Canva分割文案 · v${APP_VERSION}`;
 
     const STORAGE_KEY = 'canva-script.split-script.v2';
@@ -74,6 +74,23 @@
         };
     }
 
+    function sanitizeHistoryItem(item) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) return null;
+        return {
+            index: Math.max(0, Number(item.index) || 0),
+            serial: item.serial == null ? '' : String(item.serial),
+            date: item.date == null ? '' : String(item.date),
+            name: item.name == null ? '' : String(item.name),
+            filename: item.filename == null ? '' : String(item.filename),
+            recordedAt: item.recordedAt == null ? '' : String(item.recordedAt),
+        };
+    }
+
+    function sanitizeHistory(list) {
+        if (!Array.isArray(list)) return [];
+        return list.map(sanitizeHistoryItem).filter(Boolean);
+    }
+
     function parseStore(raw, resetParams) {
         const parsed = JSON.parse(raw);
         if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
@@ -97,7 +114,7 @@
         }
         return {
             nextIndex: Math.max(1, Number(parsed.nextIndex) || 1),
-            history: Array.isArray(parsed.history) ? parsed.history : [],
+            history: sanitizeHistory(parsed.history),
             draft,
         };
     }
