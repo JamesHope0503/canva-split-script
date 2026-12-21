@@ -1,18 +1,45 @@
 import ctypes
+import mimetypes
 import os
 import sys
 import threading
 import time
 from ctypes import wintypes
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import unquote, urlsplit
 
 import webview
 
-APP_VERSION = "1.5.4"
+APP_VERSION = "1.5.7"
 APP_TITLE = f"Canva分割文案 · v{APP_VERSION}"
 APP_W = 1200
 APP_H = 1200
+MAX_CSV_BYTES = 8 * 1024 * 1024
+STATIC_FILES = {
+    "/": "index.html",
+    "/index.html": "index.html",
+    "/styles.css": "styles.css",
+    "/app.js": "app.js",
+    "/vendor/handsontable.full.min.js": "vendor/handsontable.full.min.js",
+    "/vendor/handsontable.full.min.css": "vendor/handsontable.full.min.css",
+}
+CONTENT_TYPES = {
+    ".html": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "text/javascript; charset=utf-8",
+}
+CSP = (
+    "default-src 'self'; "
+    "script-src 'self' 'unsafe-eval'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data:; "
+    "font-src 'self' data:; "
+    "object-src 'none'; "
+    "base-uri 'none'; "
+    "frame-ancestors 'none'; "
+    "form-action 'none'"
+)
 
 
 def resource_root():
@@ -45,17 +72,64 @@ class RECT(ctypes.Structure):
     ]
 
 
-class QuietHandler(SimpleHTTPRequestHandler):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, directory=str(ROOT), **kwargs)
-
-    def end_headers(self):
-        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
-        self.send_header("Pragma", "no-cache")
-        super().end_headers()
+class QuietHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
 
     def log_message(self, format, *args):
         return
+
+    def _allowed_host(self):
+        host = (self.headers.get("Host") or "").strip().lower()
+        port = self.server.server_address[1]
+        return host in {f"127.0.0.1:{port}", f"localhost:{port}"}
+
+    def _static_target(self):
+        path = unquote(urlsplit(self.path).path)
+        relative = STATIC_FILES.get(path)
+        if not relative:
+            return None
+        root = ROOT.resolve()
+        target = (root / relative).resolve()
+        if target != root and root not in target.parents:
+            return None
+        if not target.is_file():
+            return None
+        return target
+
+    def _send_security_headers(self, content_type, length):
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(length))
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+        self.send_header("Pragma", "no-cache")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", CSP)
+
+    def _serve_static(self, write_body):
+        if not self._allowed_host():
+            self.send_error(403, "Forbidden")
+            return
+        target = self._static_target()
+        if target is None:
+            self.send_error(404, "Not Found")
+            return
+        data = target.read_bytes()
+        content_type = CONTENT_TYPES.get(
+            target.suffix.lower(),
+            mimetypes.guess_type(target.name)[0] or "application/octet-stream",
+        )
+        self.send_response(200)
+        self._send_security_headers(content_type, len(data))
+        self.end_headers()
+        if write_body:
+            self.wfile.write(data)
+
+    def do_GET(self):
+        self._serve_static(True)
+
+    def do_HEAD(self):
+        self._serve_static(False)
 
 
 def start_static_server():
@@ -148,6 +222,9 @@ class JsApi:
     def save_csv(self, filename, content):
         name = safe_filename(filename)
         text = "" if content is None else str(content)
+        encoded = text.encode("utf-8")
+        if len(encoded) > MAX_CSV_BYTES:
+            return {"ok": False, "error": "content too large"}
         window = webview.windows[0] if webview.windows else None
         if window is None:
             return {"ok": False, "error": "window missing"}
@@ -160,8 +237,16 @@ class JsApi:
         if not result:
             return {"ok": False, "cancelled": True}
         path = result[0] if isinstance(result, (list, tuple)) else result
-        Path(path).write_bytes(text.encode("utf-8"))
-        return {"ok": True, "path": str(path)}
+        target = Path(str(path))
+        if not target.is_absolute() or (target.exists() and target.is_dir()):
+            return {"ok": False, "error": "invalid path"}
+        if target.suffix.lower() != ".csv":
+            target = target.with_suffix(".csv") if target.suffix else target.with_name(target.name + ".csv")
+        try:
+            target.write_bytes(encoded)
+        except OSError:
+            return {"ok": False, "error": "write failed"}
+        return {"ok": True, "path": str(target)}
 
 
 def _window_pid(hwnd):
@@ -170,8 +255,36 @@ def _window_pid(hwnd):
     return pid.value
 
 
+def _process_image_name(pid):
+    if not pid:
+        return ""
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    kernel32 = ctypes.windll.kernel32
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return ""
+    try:
+        buf = ctypes.create_unicode_buffer(32768)
+        size = wintypes.DWORD(len(buf))
+        if not kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+            return ""
+        return Path(buf.value).name.lower()
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _is_own_app_process(pid):
+    name = _process_image_name(pid)
+    if not name:
+        return False
+    current = _process_image_name(os.getpid()) or Path(sys.executable).name.lower()
+    if name == current or name == Path(sys.executable).name.lower() or name == "splitcanva.exe":
+        return True
+    return name.startswith("python") and name.endswith(".exe")
+
+
 def _force_kill_pid(pid):
-    if not pid or pid == os.getpid():
+    if not pid or pid == os.getpid() or not _is_own_app_process(pid):
         return
     PROCESS_TERMINATE = 0x0001
     handle = ctypes.windll.kernel32.OpenProcess(PROCESS_TERMINATE, False, pid)
@@ -192,7 +305,7 @@ def close_existing():
         buf = ctypes.create_unicode_buffer(512)
         user32.GetWindowTextW(hwnd, buf, 512)
         title = buf.value or ""
-        if title.startswith("Canva分割文案") or title == "分割文案":
+        if title.startswith("Canva分割文案") and _is_own_app_process(_window_pid(hwnd)):
             found.append(hwnd)
         return True
 
@@ -259,6 +372,6 @@ if __name__ == "__main__":
         import traceback
         detail = traceback.format_exc()
         log_path.write_text(detail, encoding="utf-8")
-        show_error(detail[-800:])
+        show_error("启动失败，请查看 launch.log")
         raise
 

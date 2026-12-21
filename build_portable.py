@@ -31,7 +31,7 @@ def main():
     dest = RELEASE_DIR / exe_name
 
     python = str(PY if PY.exists() else sys.executable)
-    run([python, "-m", "pip", "install", "-q", "pyinstaller>=6.0,<7"])
+    run([python, "-m", "pip", "install", "-q", "pyinstaller>=6.22.2,<7"])
     run([
         python, "-m", "PyInstaller",
         "--noconfirm",

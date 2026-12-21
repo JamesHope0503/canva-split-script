@@ -16,7 +16,8 @@ if not exist "%PY%" (
     pause
     exit /b 1
   )
-  "%PY%" -m pip install -q -r "%~dp0requirements.txt"
+  "%PY%" -m pip install -q --upgrade "pip>=26.2" "setuptools>=84.1.0"
+  "%PY%" -m pip install -q -r "%~dp0requirements.lock"
   if errorlevel 1 (
     echo pip install failed.
     pause

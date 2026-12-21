@@ -1,0 +1,8 @@
+bottle==0.13.5
+cffi==2.1.1
+clr_loader==0.3.1
+proxy_tools==0.1.0
+pycparser==3.0
+pythonnet==3.1.0
+pywebview==5.4
+typing_extensions==4.16.0

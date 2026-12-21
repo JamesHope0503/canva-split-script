@@ -1,5 +1,5 @@
 (function () {
-    const APP_VERSION = '1.5.4';
+    const APP_VERSION = '1.5.7';
     document.title = `Canva分割文案 · v${APP_VERSION}`;
 
     const STORAGE_KEY = 'canva-script.split-script.v2';
@@ -76,8 +76,21 @@
 
     function parseStore(raw, resetParams) {
         const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            return defaultStore();
+        }
         const base = defaultStore();
-        const draft = Object.assign({}, base.draft, parsed.draft || {});
+        const incoming = parsed.draft && typeof parsed.draft === 'object' && !Array.isArray(parsed.draft)
+            ? parsed.draft
+            : {};
+        const draft = Object.assign({}, base.draft);
+        if (typeof incoming.projectName === 'string') draft.projectName = incoming.projectName;
+        if (incoming.targetCount != null) draft.targetCount = incoming.targetCount;
+        if (incoming.templateSets != null) draft.templateSets = incoming.templateSets;
+        if (Array.isArray(incoming.originalRows)) draft.originalRows = incoming.originalRows;
+        if (typeof incoming.filename === 'string') draft.filename = incoming.filename;
+        if (typeof incoming.filenameTouched === 'boolean') draft.filenameTouched = incoming.filenameTouched;
+        if (typeof incoming.useSignature === 'boolean') draft.useSignature = incoming.useSignature;
         if (resetParams) {
             draft.targetCount = DEFAULT_TARGET;
             draft.templateSets = DEFAULT_SETS;
@@ -393,7 +406,10 @@
     }
 
     function csvEscape(value) {
-        const s = value == null ? '' : String(value);
+        let s = value == null ? '' : String(value);
+        if (/^[=+\-@\t\r]/.test(s) || /^[\t\r ]+[=+\-@]/.test(s)) {
+            s = `'${s}`;
+        }
         if (/[",\n\r]/.test(s)) return `"${s.replace(/"/g, '""')}"`;
         return s;
     }
@@ -701,6 +717,16 @@
             allowRemoveRow: true,
             stretchH: 'none',
             licenseKey: 'non-commercial-and-evaluation',
+            renderer: 'text',
+            beforePaste(data) {
+                if (!Array.isArray(data)) return;
+                for (let r = 0; r < data.length; r += 1) {
+                    if (!Array.isArray(data[r])) continue;
+                    for (let c = 0; c < data[r].length; c += 1) {
+                        data[r][c] = data[r][c] == null ? '' : String(data[r][c]);
+                    }
+                }
+            },
         };
     }
 
@@ -781,6 +807,19 @@
             .replace(/\u00a0/g, ' ')
             .replace(/\r\n/g, '\n')
             .replace(/\r/g, '\n');
+    }
+
+    function clipboardPlainText(plain, html) {
+        const text = String(plain == null ? '' : plain);
+        if (text) return text;
+        const src = String(html == null ? '' : html);
+        if (!src) return '';
+        try {
+            const doc = new DOMParser().parseFromString(src, 'text/html');
+            return String(doc.body && doc.body.textContent != null ? doc.body.textContent : '');
+        } catch (e) {
+            return '';
+        }
     }
 
     function parseHtmlTable(html) {
@@ -1007,6 +1046,26 @@
         return true;
     }
 
+    function pastePlainIntoOpenEditor(hot, text) {
+        const editor = hot && typeof hot.getActiveEditor === 'function' ? hot.getActiveEditor() : null;
+        const textarea = editor && (editor.TEXTAREA || editor.textarea);
+        const value = String(text == null ? '' : text);
+        if (!textarea) {
+            const sel = hot.getSelectedLast && hot.getSelectedLast();
+            if (!sel) return false;
+            hot.setDataAtCell(Math.min(sel[0], sel[2]), Math.min(sel[1], sel[3]), value, 'CopyPaste.paste');
+            return true;
+        }
+        const start = Number.isFinite(textarea.selectionStart) ? textarea.selectionStart : textarea.value.length;
+        const end = Number.isFinite(textarea.selectionEnd) ? textarea.selectionEnd : start;
+        const current = String(textarea.value || '');
+        textarea.value = current.slice(0, start) + value + current.slice(end);
+        const pos = start + value.length;
+        textarea.selectionStart = pos;
+        textarea.selectionEnd = pos;
+        return true;
+    }
+
     function pastePlainIntoSelectedCell(hot, text) {
         if (!hot || hot.isDestroyed) return false;
         const sel = hot.getSelectedLast && hot.getSelectedLast();
@@ -1104,7 +1163,9 @@
         return String(s == null ? '' : s)
             .replace(/&/g, '&amp;')
             .replace(/</g, '&lt;')
-            .replace(/>/g, '&gt;');
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
     }
 
     function gridToHtmlTable(data) {
@@ -1151,18 +1212,29 @@
     function bindClipboardEvents() {
         document.addEventListener('paste', (event) => {
             const hot = resolveHotForClipboard(event);
-            if (!hot || isHotEditorOpen(hot)) return;
+            if (!hot) return;
+            const editorOpen = isHotEditorOpen(hot);
             const sel = hot.getSelectedLast && hot.getSelectedLast();
-            if (!sel) return;
+            if (!sel && !editorOpen) return;
             const plain = event.clipboardData ? event.clipboardData.getData('text/plain') : '';
             const html = event.clipboardData ? (event.clipboardData.getData('text/html') || '') : '';
             if (plain == null && !html) return;
             event.preventDefault();
             event.stopImmediatePropagation();
+            if (editorOpen) {
+                pastePlainIntoOpenEditor(hot, clipboardPlainText(plain, html));
+                return;
+            }
             const multi = sel[0] !== sel[2] || sel[1] !== sel[3];
             const grid = resolvePasteGrid(plain, html);
             if (isMultiCellGrid(grid) || multi) pasteIntoSelectionLikeExcel(hot, plain, html);
-            else pastePlainIntoSelectedCell(hot, grid[0] && grid[0][0] != null ? grid[0][0] : plain);
+            else pastePlainIntoSelectedCell(hot, clipboardPlainText(plain, html) || (grid[0] && grid[0][0] != null ? grid[0][0] : plain));
+        }, true);
+
+        document.addEventListener('drop', (event) => {
+            if (!isHotSurface(event.target) && !isNativeTextField(event.target)) return;
+            event.preventDefault();
+            event.stopImmediatePropagation();
         }, true);
 
         document.addEventListener('copy', (event) => {
@@ -1579,7 +1651,5 @@
     renderRightHot();
     bindUi();
     restoreDraft();
-    window.__leftHot = leftHot;
-    window.__rightHot = rightHot;
     requestAnimationFrame(refreshTablesSize);
 })();
